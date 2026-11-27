@@ -58,15 +58,15 @@ class Controleur extends BaseController
         $actionsAdmin = ['admin', 'adminFormulaire', 'adminEnregistrer', 'adminSupprimer'];
 
         if (in_array($action, $actionsAdmin, true) && $role !== 'administrateur') {
-            return $this->accesRefuse();
+            return $this->refuserAction($action, $role);
         }
 
         if (in_array($action, $actionsVisiteur, true) && $role !== 'visiteur') {
-            return $this->accesRefuse();
+            return $this->refuserAction($action, $role);
         }
 
         if (in_array($action, $actionsComptable, true) && $role !== 'comptable') {
-            return $this->accesRefuse();
+            return $this->refuserAction($action, $role);
         }
 
         switch ($action) {
@@ -163,12 +163,25 @@ class Controleur extends BaseController
         $Modele = new \App\Models\Modele();
 
         // appel d'une fonction du modele
-        $utilisateur = $Modele->getUtilisateurParLogin($login);
+        try {
+            $utilisateur = $Modele->getUtilisateurParLogin($login);
+        } catch (\CodeIgniter\Database\Exceptions\DatabaseException $e) {
+            // LOG EMERGENCY : sans base de donnees, plus personne ne peut utiliser l'application
+            log_message('emergency', 'Base de données inaccessible, application inutilisable : {erreur}', ['erreur' => $e->getMessage()]);
+
+            return $this->formulaireConnexion('Le service est momentanément indisponible. Réessayez plus tard.');
+        }
 
         // identifiants incorrects
         if ($utilisateur === null || ! $this->motDePasseValide($mdp, $utilisateur['mdp'])) {
+            // LOG WARNING : echec de connexion (le mot de passe n'est jamais ecrit dans le journal)
+            log_message('warning', 'Échec de connexion pour le login « {login} » depuis {ip}', ['login' => $login, 'ip' => $this->request->getIPAddress()]);
+
             return $this->formulaireConnexion('Identifiants incorrects.');
         }
+
+        // LOG INFO : connexion reussie
+        log_message('info', 'Connexion de {login} (profil {role})', ['login' => $login, 'role' => $utilisateur['role']]);
 
         // ouverture de la session
         session()->set([
@@ -285,8 +298,21 @@ class Controleur extends BaseController
         $fiche = $Modele->getFicheFrais($idVisiteur, $mois);
 
         if ($fiche === null) {
-            $Modele->creerFicheFrais($idVisiteur, $mois);
-            $fiche = $Modele->getFicheFrais($idVisiteur, $mois);
+            try {
+                $Modele->creerFicheFrais($idVisiteur, $mois);
+                $fiche = $Modele->getFicheFrais($idVisiteur, $mois);
+            } catch (\Throwable $e) {
+                $fiche = null;
+                $cause = $e->getMessage();
+            }
+
+            if ($fiche === null) {
+                // LOG CRITICAL : la saisie des frais est impossible pour ce visiteur
+                log_message('critical', 'Création impossible de la fiche {mois} du visiteur {id} : {cause}',
+                    ['mois' => $mois, 'id' => $idVisiteur, 'cause' => $cause ?? 'la transaction a échoué (erreur SQL détaillée juste avant dans le journal)']);
+
+                return view('vueMessage', ['message' => "La fiche du mois n'a pas pu être créée. Réessayez plus tard ou contactez l'administrateur."]);
+            }
         }
 
         $donnees = [
@@ -319,6 +345,10 @@ class Controleur extends BaseController
         $fiche = $Modele->getFicheFrais($idVisiteur, $mois);
 
         if ($fiche === null || $fiche['idEtat'] !== 'CR') {
+            // LOG ERROR : modification d'une fiche qui n'est plus en cours de saisie (refusee)
+            log_message('error', 'Modification refusée : fiche {mois} du visiteur {id} à l\'état {etat}',
+                ['mois' => $mois, 'id' => $idVisiteur, 'etat' => $fiche['idEtat'] ?? 'inexistante']);
+
             return $this->saisir('', "Cette fiche n'est plus modifiable.");
         }
 
@@ -334,6 +364,10 @@ class Controleur extends BaseController
                 return $this->saisir('', 'Les quantités doivent être des nombres entiers positifs ou nuls.');
             }
         }
+
+        // LOG DEBUG : valeurs recues, utiles pour mettre au point le calcul des frais
+        log_message('debug', 'Quantités forfait reçues pour {id} / {mois} : {quantites}',
+            ['id' => $idVisiteur, 'mois' => $mois, 'quantites' => json_encode($quantites)]);
 
         foreach ($quantites as $idFrais => $quantite) {
             $Modele->majQuantiteForfait($idVisiteur, $mois, $idFrais, (int) $quantite);
@@ -412,6 +446,10 @@ class Controleur extends BaseController
         if ($nb === 0) {
             return $this->saisir('', 'Ce frais hors forfait est introuvable.');
         }
+
+        // LOG NOTICE : suppression d'une donnee (evenement normal mais a tracer)
+        log_message('notice', 'Frais hors forfait n° {num} supprimé par le visiteur {id} (fiche {mois})',
+            ['num' => $id, 'id' => $idVisiteur, 'mois' => $mois]);
 
         return $this->saisir('Le frais hors forfait a été supprimé.');
     }
@@ -727,6 +765,20 @@ class Controleur extends BaseController
         $data['message'] = $message;
 
         return view('vueMessage', $data);
+    }
+
+    /**
+     * Refuse une action reservee a un autre profil et la trace dans le journal.
+     * Depuis l'interface, ce cas ne peut pas arriver : il signale une adresse
+     * modifiee a la main, donc une tentative d'acces a verifier rapidement.
+     */
+    private function refuserAction($action, $role)
+    {
+        // LOG ALERT : tentative d'acces a une fonction d'un autre profil
+        log_message('alert', 'Tentative d\'accès refusée : action « {action} » demandée par {id} (profil {role}) depuis {ip}',
+            ['action' => $action, 'id' => session()->get('id'), 'role' => $role, 'ip' => $this->request->getIPAddress()]);
+
+        return $this->accesRefuse();
     }
 
     // =================================================================
